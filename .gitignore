@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+plantvillage dataset/
+*.log
+model_full.pkl
+AGRO CARE AI.pdf
