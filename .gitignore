@@ -3,5 +3,10 @@ __pycache__/
 *.pyc
 plantvillage dataset/
 *.log
+.keras/
+Train/
+Validation/
+Test/
 model_full.pkl
+model.pkl
 AGRO CARE AI.pdf

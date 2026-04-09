@@ -1,3 +1,4 @@
+import json
 import pickle
 from pathlib import Path
 from typing import Optional, Tuple
@@ -7,7 +8,13 @@ import streamlit as st
 from PIL import Image
 
 ROOT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = ROOT_DIR / "model.pkl"
+MODEL_PATHS = [
+    ROOT_DIR / "model.keras",
+    ROOT_DIR / "model.h5",
+    ROOT_DIR / "model.pkl",
+    ROOT_DIR / "model_full.pkl",
+]
+META_PATH = ROOT_DIR / "model_meta.json"
 IMAGE_SIZE = (64, 64)
 
 
@@ -269,14 +276,41 @@ div[data-testid="stSidebar"] code {
     )
 
 
-def load_model() -> Tuple[Optional[object], Optional[str]]:
-    if not MODEL_PATH.exists():
-        return None, None
+def load_meta() -> dict:
+    if not META_PATH.exists():
+        return {}
     try:
-        with open(MODEL_PATH, "rb") as f:
-            return pickle.load(f), None
-    except Exception as exc:  # pragma: no cover - defensive
-        return None, str(exc)
+        return json.loads(META_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def load_model() -> Tuple[Optional[object], Optional[str], Optional[Path], dict]:
+    last_error = None
+    for path in MODEL_PATHS:
+        if not path.exists():
+            continue
+        if path.suffix in (".keras", ".h5"):
+            try:
+                import tensorflow as tf  # type: ignore
+            except Exception as exc:
+                last_error = str(exc)
+                continue
+            try:
+                model = tf.keras.models.load_model(path)
+                meta = load_meta()
+                meta.setdefault("kind", "keras")
+                return model, None, path, meta
+            except Exception as exc:  # pragma: no cover - defensive
+                last_error = str(exc)
+                continue
+        try:
+            with open(path, "rb") as f:
+                model = pickle.load(f)
+            return model, None, path, {"kind": "pickle"}
+        except Exception as exc:  # pragma: no cover - defensive
+            last_error = str(exc)
+    return None, last_error, None, {}
 
 
 def unwrap_model(model):
@@ -289,12 +323,16 @@ def unwrap_model(model):
     return getattr(model, "model", model)
 
 
-def get_feature_count(model) -> Optional[int]:
+def get_feature_count(model, model_kind: Optional[str]) -> Optional[int]:
+    if model_kind == "keras":
+        return None
     base_model = unwrap_model(model)
     return getattr(base_model, "n_features_in_", None)
 
 
-def get_encoder_classes(model) -> Optional[np.ndarray]:
+def get_encoder_classes(model, model_meta: dict) -> Optional[np.ndarray]:
+    if model_meta and "classes" in model_meta:
+        return np.array(model_meta["classes"])
     if isinstance(model, dict):
         for key in ("classes", "class_names", "labels"):
             if key in model:
@@ -306,7 +344,11 @@ def get_encoder_classes(model) -> Optional[np.ndarray]:
     return getattr(base_model, "classes_", None)
 
 
-def get_image_size(model):
+def get_image_size(model, model_meta: dict):
+    if model_meta and "image_size" in model_meta:
+        size = model_meta["image_size"]
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            return tuple(int(v) for v in size)
     if isinstance(model, dict) and "image_size" in model:
         size = model["image_size"]
         if isinstance(size, (list, tuple)) and len(size) == 2:
@@ -314,10 +356,15 @@ def get_image_size(model):
     return IMAGE_SIZE
 
 
-def prepare_image_features(image: Image.Image, image_size=IMAGE_SIZE) -> np.ndarray:
+def prepare_image_features(
+    image: Image.Image, image_size=IMAGE_SIZE, for_keras: bool = False
+) -> np.ndarray:
     image = image.convert("RGB")
     image = image.resize(image_size)
-    array = np.asarray(image, dtype=np.float32) / 255.0
+    array = np.asarray(image, dtype=np.float32)
+    if for_keras:
+        return np.expand_dims(array, axis=0)
+    array = array / 255.0
     return array.flatten().reshape(1, -1)
 
 
@@ -382,7 +429,25 @@ def get_solution_tips(label) -> list:
     ]
 
 
-def render_prediction(model, X, classes) -> None:
+def render_prediction(model, X, classes, model_kind: Optional[str]) -> None:
+    if model_kind == "keras":
+        preds = model.predict(X, verbose=0)
+        idx = int(np.argmax(preds[0]))
+        raw_label = classes[idx] if classes is not None and idx < len(classes) else str(idx)
+        display_pred = prettify_label(raw_label)
+        st.success(f"Prediction: {display_pred}")
+        confidence = float(np.max(preds[0]))
+        st.progress(confidence)
+        st.caption(f"Confidence: {confidence * 100:.1f}%")
+        if confidence < 0.4:
+            st.warning("Low confidence prediction. Try a clearer leaf photo.")
+
+        tips = get_solution_tips(raw_label)
+        st.markdown("**Suggested Care**")
+        for tip in tips:
+            st.write(f"- {tip}")
+        st.caption("General guidance only. Confirm with local experts for severe cases.")
+        return
     base_model = unwrap_model(model)
     if not hasattr(base_model, "predict"):
         raise ValueError("Loaded model.pkl does not contain a valid model with predict().")
@@ -423,13 +488,15 @@ def render_prediction(model, X, classes) -> None:
 st.set_page_config(page_title="AgroCare AI", page_icon=":seedling:", layout="wide")
 inject_css()
 
-model, model_error = load_model()
-feature_count = get_feature_count(model) if model is not None else None
-classes = get_encoder_classes(model) if model is not None else None
-image_size = get_image_size(model)
+model, model_error, model_path, model_meta = load_model()
+model_kind = model_meta.get("kind") if model_meta else None
+feature_count = get_feature_count(model, model_kind) if model is not None else None
+classes = get_encoder_classes(model, model_meta) if model is not None else None
+image_size = get_image_size(model, model_meta)
 
 model_status = "Loaded" if model is not None else "Missing"
-feature_value = str(feature_count) if feature_count is not None else "Unknown"
+model_file = model_path.name if model_path is not None else "None"
+feature_value = str(feature_count) if feature_count is not None else "N/A" if model_kind == "keras" else "Unknown"
 class_value = str(len(classes)) if classes is not None else "Unknown"
 image_value = f"{image_size[0]}x{image_size[1]}" if model is not None else "Unknown"
 
@@ -440,7 +507,7 @@ st.markdown(
     <div class="badge">AgroCare AI</div>
     <h1>Harvest Health Intelligence</h1>
     <p>
-      Plug in your `model.pkl` and get instant crop diagnostics from leaf images.
+      Plug in your `model.keras`, `model.pkl`, or `model_full.pkl` and get instant crop diagnostics from leaf images.
       This UI stays focused on image-based prediction only.
     </p>
   </div>
@@ -455,6 +522,10 @@ st.markdown(
   <div class="circle-card">
     <h4>Model Status</h4>
     <p>{model_status}</p>
+  </div>
+  <div class="circle-card">
+    <h4>Model File</h4>
+    <p>{model_file}</p>
   </div>
   <div class="circle-card">
     <h4>Expected Features</h4>
@@ -475,6 +546,7 @@ st.markdown(
 </div>
     """.format(
         model_status=model_status,
+        model_file=model_file,
         feature_value=feature_value,
         class_value=class_value,
         image_value=image_value,
@@ -484,7 +556,7 @@ st.markdown(
 
 if model is None:
     st.markdown(
-        '<div class="callout">Model not found. Place `model.pkl` in the project root and restart the app.</div>',
+        '<div class="callout">Model not found. Place `model.keras`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.</div>',
         unsafe_allow_html=True,
     )
 
@@ -509,11 +581,11 @@ with tabs[0]:
                 st.error("Please upload a leaf image before running the prediction.")
             else:
                 try:
-                    X = prepare_image_features(preview, image_size=image_size)
+                    X = prepare_image_features(preview, image_size=image_size, for_keras=model_kind == "keras")
                     if feature_count is not None and X.shape[1] != feature_count:
                         st.error(f"Model expects {feature_count} features, got {X.shape[1]}.")
                     else:
-                        render_prediction(model, X, classes)
+                        render_prediction(model, X, classes, model_kind)
                 except Exception as exc:
                     st.error(f"Failed to predict: {exc}")
     with image_cols[1]:
@@ -533,8 +605,8 @@ with tabs[0]:
 with st.sidebar:
     st.markdown("## Status")
     if model_error:
-        st.error("Model load error. Please replace model.pkl.")
+        st.error("Model load error. Please replace model.keras, model.pkl, or model_full.pkl.")
     elif model is None:
-        st.warning("Model missing. Add model.pkl to the project root.")
+        st.warning("Model missing. Add model.keras, model.pkl, or model_full.pkl to the project root.")
     else:
-        st.success("Model loaded successfully.")
+        st.success(f"Model loaded successfully: {model_file}")

@@ -1,0 +1,12 @@
+{
+  "classes": [
+    "Healthy",
+    "Powdery",
+    "Rust"
+  ],
+  "image_size": [
+    160,
+    160
+  ],
+  "kind": "keras"
+}

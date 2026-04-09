@@ -36,13 +36,13 @@ The script will create a local `.venv`, install dependencies, and launch Streaml
 
 ## Training a model (optional)
 
-You can train a lightweight RandomForest model with the provided script:
+Train a higher-accuracy CNN (recommended) using the current folder structure:
 
 ```bash
-python train.py --dataset "plantvillage dataset/grayscale" --output model.pkl
+python train.py --train-dir "Train/Train" --val-dir "Validation/Validation" --preset cnn --image-size 160 --epochs 12 --fine-tune --output model.keras
 ```
 
-This will save a `model.pkl` artifact that includes:
+This will save a `model.keras` model plus a `model_meta.json` file that includes:
 - The trained model
 - Class labels
 - The image size used during training
