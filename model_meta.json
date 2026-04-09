@@ -8,5 +8,5 @@
     160,
     160
   ],
-  "kind": "keras"
+  "kind": "onnx"
 }

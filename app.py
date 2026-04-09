@@ -9,6 +9,7 @@ from PIL import Image
 
 ROOT_DIR = Path(__file__).resolve().parent
 MODEL_PATHS = [
+    ROOT_DIR / "model.onnx",
     ROOT_DIR / "model.keras",
     ROOT_DIR / "model.h5",
     ROOT_DIR / "model.pkl",
@@ -290,6 +291,23 @@ def load_model() -> Tuple[Optional[object], Optional[str], Optional[Path], dict]
     for path in MODEL_PATHS:
         if not path.exists():
             continue
+        if path.suffix == ".onnx":
+            try:
+                import onnxruntime as ort  # type: ignore
+            except Exception as exc:
+                last_error = str(exc)
+                continue
+            try:
+                session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                meta = load_meta()
+                meta["kind"] = "onnx"
+                return {
+                    "session": session,
+                    "input_name": session.get_inputs()[0].name,
+                }, None, path, meta
+            except Exception as exc:  # pragma: no cover - defensive
+                last_error = str(exc)
+                continue
         if path.suffix in (".keras", ".h5"):
             try:
                 import tensorflow as tf  # type: ignore
@@ -299,7 +317,7 @@ def load_model() -> Tuple[Optional[object], Optional[str], Optional[Path], dict]
             try:
                 model = tf.keras.models.load_model(path)
                 meta = load_meta()
-                meta.setdefault("kind", "keras")
+                meta["kind"] = "keras"
                 return model, None, path, meta
             except Exception as exc:  # pragma: no cover - defensive
                 last_error = str(exc)
@@ -324,7 +342,7 @@ def unwrap_model(model):
 
 
 def get_feature_count(model, model_kind: Optional[str]) -> Optional[int]:
-    if model_kind == "keras":
+    if model_kind in {"keras", "onnx"}:
         return None
     base_model = unwrap_model(model)
     return getattr(base_model, "n_features_in_", None)
@@ -357,12 +375,12 @@ def get_image_size(model, model_meta: dict):
 
 
 def prepare_image_features(
-    image: Image.Image, image_size=IMAGE_SIZE, for_keras: bool = False
+    image: Image.Image, image_size=IMAGE_SIZE, raw_pixel_input: bool = False
 ) -> np.ndarray:
     image = image.convert("RGB")
     image = image.resize(image_size)
     array = np.asarray(image, dtype=np.float32)
-    if for_keras:
+    if raw_pixel_input:
         return np.expand_dims(array, axis=0)
     array = array / 255.0
     return array.flatten().reshape(1, -1)
@@ -430,6 +448,24 @@ def get_solution_tips(label) -> list:
 
 
 def render_prediction(model, X, classes, model_kind: Optional[str]) -> None:
+    if model_kind == "onnx":
+        preds = model["session"].run(None, {model["input_name"]: X})[0]
+        idx = int(np.argmax(preds[0]))
+        raw_label = classes[idx] if classes is not None and idx < len(classes) else str(idx)
+        display_pred = prettify_label(raw_label)
+        st.success(f"Prediction: {display_pred}")
+        confidence = float(np.max(preds[0]))
+        st.progress(confidence)
+        st.caption(f"Confidence: {confidence * 100:.1f}%")
+        if confidence < 0.4:
+            st.warning("Low confidence prediction. Try a clearer leaf photo.")
+
+        tips = get_solution_tips(raw_label)
+        st.markdown("**Suggested Care**")
+        for tip in tips:
+            st.write(f"- {tip}")
+        st.caption("General guidance only. Confirm with local experts for severe cases.")
+        return
     if model_kind == "keras":
         preds = model.predict(X, verbose=0)
         idx = int(np.argmax(preds[0]))
@@ -507,7 +543,7 @@ st.markdown(
     <div class="badge">AgroCare AI</div>
     <h1>Harvest Health Intelligence</h1>
     <p>
-      Plug in your `model.keras`, `model.pkl`, or `model_full.pkl` and get instant crop diagnostics from leaf images.
+      Plug in your `model.onnx`, `model.keras`, `model.pkl`, or `model_full.pkl` and get instant crop diagnostics from leaf images.
       This UI stays focused on image-based prediction only.
     </p>
   </div>
@@ -556,7 +592,7 @@ st.markdown(
 
 if model is None:
     st.markdown(
-        '<div class="callout">Model not found. Place `model.keras`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.</div>',
+        '<div class="callout">Model not found. Place `model.onnx`, `model.keras`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.</div>',
         unsafe_allow_html=True,
     )
 
@@ -576,12 +612,16 @@ with tabs[0]:
 
         if st.button("Run Image Prediction"):
             if model is None:
-                st.error("No model is loaded. Place `model.pkl` in the project root and restart the app.")
+                st.error("No model is loaded. Place `model.onnx`, `model.keras`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.")
             elif image_file is None:
                 st.error("Please upload a leaf image before running the prediction.")
             else:
                 try:
-                    X = prepare_image_features(preview, image_size=image_size, for_keras=model_kind == "keras")
+                    X = prepare_image_features(
+                        preview,
+                        image_size=image_size,
+                        raw_pixel_input=model_kind in {"keras", "onnx"},
+                    )
                     if feature_count is not None and X.shape[1] != feature_count:
                         st.error(f"Model expects {feature_count} features, got {X.shape[1]}.")
                     else:
@@ -605,8 +645,8 @@ with tabs[0]:
 with st.sidebar:
     st.markdown("## Status")
     if model_error:
-        st.error("Model load error. Please replace model.keras, model.pkl, or model_full.pkl.")
+        st.error("Model load error. Please replace model.onnx, model.keras, model.pkl, or model_full.pkl.")
     elif model is None:
-        st.warning("Model missing. Add model.keras, model.pkl, or model_full.pkl to the project root.")
+        st.warning("Model missing. Add model.onnx, model.keras, model.pkl, or model_full.pkl to the project root.")
     else:
         st.success(f"Model loaded successfully: {model_file}")

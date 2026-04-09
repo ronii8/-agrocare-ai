@@ -261,9 +261,26 @@ def train_cnn(
         print(f"Validation accuracy: {val_acc:.3f}")
 
     model.save(output_path)
-    meta = {"classes": class_names, "image_size": list(image_size), "kind": "keras"}
+    meta = {"classes": class_names, "image_size": list(image_size), "kind": "onnx"}
     meta_path = output_path.with_name("model_meta.json")
     meta_path.write_text(json.dumps(meta, indent=2))
+
+    onnx_path = output_path.with_suffix(".onnx")
+    try:
+        import tf2onnx  # noqa: F401
+
+        infer_inputs = tf.keras.Input(shape=(*image_size, 3), name="image")
+        infer_x = tf.keras.applications.mobilenet_v2.preprocess_input(infer_inputs)
+        infer_x = model.get_layer("mobilenetv2_1.00_160")(infer_x, training=False)
+        infer_x = model.get_layer("dropout")(infer_x, training=False)
+        infer_outputs = model.get_layer("dense")(infer_x)
+        infer_model = tf.keras.Model(infer_inputs, infer_outputs, name="agrocare_infer")
+        _ = infer_model(tf.zeros((1, image_size[0], image_size[1], 3), dtype=tf.float32))
+        infer_model.export(onnx_path, format="onnx")
+        print(f"Saved ONNX model to: {onnx_path.resolve()}")
+    except Exception as exc:
+        print(f"Warning: failed to export ONNX model ({exc}).")
+
     print(f"Saved model to: {output_path.resolve()}")
     print(f"Saved meta to: {meta_path.resolve()}")
 
