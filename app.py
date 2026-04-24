@@ -1,7 +1,7 @@
 import json
 import pickle
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import streamlit as st
@@ -17,6 +17,8 @@ MODEL_PATHS = [
 ]
 META_PATH = ROOT_DIR / "model_meta.json"
 IMAGE_SIZE = (64, 64)
+SUPPORTED_UPLOAD_TYPES = ["jpg", "jpeg", "png", "webp"]
+TOP_MATCH_COUNT = 3
 
 
 # Compatibility wrapper for models saved with a label encoder.
@@ -286,49 +288,129 @@ def load_meta() -> dict:
         return {}
 
 
-def load_model() -> Tuple[Optional[object], Optional[str], Optional[Path], dict]:
-    last_error = None
-    for path in MODEL_PATHS:
-        if not path.exists():
-            continue
-        if path.suffix == ".onnx":
-            try:
-                import onnxruntime as ort  # type: ignore
-            except Exception as exc:
-                last_error = str(exc)
-                continue
-            try:
-                session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-                meta = load_meta()
-                meta["kind"] = "onnx"
-                return {
-                    "session": session,
-                    "input_name": session.get_inputs()[0].name,
-                }, None, path, meta
-            except Exception as exc:  # pragma: no cover - defensive
-                last_error = str(exc)
-                continue
-        if path.suffix in (".keras", ".h5"):
-            try:
-                import tensorflow as tf  # type: ignore
-            except Exception as exc:
-                last_error = str(exc)
-                continue
-            try:
-                model = tf.keras.models.load_model(path)
-                meta = load_meta()
-                meta["kind"] = "keras"
-                return model, None, path, meta
-            except Exception as exc:  # pragma: no cover - defensive
-                last_error = str(exc)
-                continue
+def discover_model_files() -> List[Path]:
+    return [path for path in MODEL_PATHS if path.exists()]
+
+
+@st.cache_data(show_spinner=False)
+def inspect_model_file(path_str: str, path_mtime: float, meta_mtime: float) -> dict:
+    del path_mtime, meta_mtime
+    path = Path(path_str)
+    meta = load_meta()
+    summary = {
+        "name": path.name,
+        "path": path_str,
+        "kind": path.suffix.lower().lstrip("."),
+        "class_count": None,
+        "image_size": None,
+        "error": None,
+    }
+
+    if path.suffix.lower() == ".pkl":
         try:
             with open(path, "rb") as f:
-                model = pickle.load(f)
-            return model, None, path, {"kind": "pickle"}
+                payload = pickle.load(f)
+            if isinstance(payload, dict):
+                classes = None
+                for key in ("classes", "class_names", "labels"):
+                    if key in payload:
+                        classes = payload[key]
+                        break
+                if classes is not None:
+                    summary["class_count"] = len(classes)
+                elif payload.get("num_classes") is not None:
+                    summary["class_count"] = int(payload["num_classes"])
+                image_size = payload.get("image_size")
+                if isinstance(image_size, (list, tuple)) and len(image_size) == 2:
+                    summary["image_size"] = f"{int(image_size[0])}x{int(image_size[1])}"
         except Exception as exc:  # pragma: no cover - defensive
-            last_error = str(exc)
-    return None, last_error, None, {}
+            summary["error"] = str(exc)
+    else:
+        classes = meta.get("classes")
+        if isinstance(classes, list):
+            summary["class_count"] = len(classes)
+        elif meta.get("num_classes") is not None:
+            try:
+                summary["class_count"] = int(meta["num_classes"])
+            except (TypeError, ValueError):
+                summary["class_count"] = None
+        image_size = meta.get("image_size")
+        if isinstance(image_size, (list, tuple)) and len(image_size) == 2:
+            summary["image_size"] = f"{int(image_size[0])}x{int(image_size[1])}"
+    return summary
+
+
+def format_model_option(summary: dict) -> str:
+    parts = [summary["name"]]
+    if summary.get("class_count") is not None:
+        parts.append(f'{summary["class_count"]} classes')
+    if summary.get("image_size"):
+        parts.append(summary["image_size"])
+    if summary.get("error"):
+        parts.append("inspect error")
+    return " | ".join(parts)
+
+
+def choose_default_model_name(model_summaries: List[dict]) -> Optional[str]:
+    if not model_summaries:
+        return None
+    best_summary = max(
+        model_summaries,
+        key=lambda summary: (
+            summary.get("class_count") if summary.get("class_count") is not None else -1,
+            Path(summary["path"]).stat().st_mtime,
+        ),
+    )
+    return best_summary["name"]
+
+
+@st.cache_resource(show_spinner=False)
+def load_model(path_str: str, path_mtime: float, meta_mtime: float) -> Tuple[Optional[object], Optional[str], Optional[Path], dict]:
+    del path_mtime, meta_mtime
+    if not path_str:
+        return None, None, None, {}
+
+    path = Path(path_str)
+    if not path.exists():
+        return None, f"Model file not found: {path}", None, {}
+
+    if path.suffix == ".onnx":
+        try:
+            import onnxruntime as ort  # type: ignore
+        except Exception as exc:
+            return None, str(exc), None, {}
+        try:
+            session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+            meta = load_meta()
+            meta["kind"] = "onnx"
+            return {
+                "session": session,
+                "input_name": session.get_inputs()[0].name,
+            }, None, path, meta
+        except Exception as exc:  # pragma: no cover - defensive
+            return None, str(exc), None, {}
+
+    if path.suffix in (".keras", ".h5"):
+        try:
+            import tensorflow as tf  # type: ignore
+        except Exception as exc:
+            return None, str(exc), None, {}
+        try:
+            model = tf.keras.models.load_model(path)
+            meta = load_meta()
+            meta["kind"] = "keras"
+            return model, None, path, meta
+        except Exception as exc:  # pragma: no cover - defensive
+            return None, str(exc), None, {}
+
+    try:
+        with open(path, "rb") as f:
+            model = pickle.load(f)
+        meta = load_meta()
+        meta["kind"] = "pickle"
+        return model, None, path, meta
+    except Exception as exc:  # pragma: no cover - defensive
+        return None, str(exc), None, {}
 
 
 def unwrap_model(model):
@@ -349,8 +431,6 @@ def get_feature_count(model, model_kind: Optional[str]) -> Optional[int]:
 
 
 def get_encoder_classes(model, model_meta: dict) -> Optional[np.ndarray]:
-    if model_meta and "classes" in model_meta:
-        return np.array(model_meta["classes"])
     if isinstance(model, dict):
         for key in ("classes", "class_names", "labels"):
             if key in model:
@@ -359,19 +439,34 @@ def get_encoder_classes(model, model_meta: dict) -> Optional[np.ndarray]:
     if encoder is not None and hasattr(encoder, "classes_"):
         return encoder.classes_
     base_model = unwrap_model(model)
-    return getattr(base_model, "classes_", None)
+    model_classes = getattr(base_model, "classes_", None)
+    if model_classes is not None:
+        return model_classes
+    if model_meta and "classes" in model_meta:
+        return np.array(model_meta["classes"])
+    return None
 
 
 def get_image_size(model, model_meta: dict):
-    if model_meta and "image_size" in model_meta:
-        size = model_meta["image_size"]
-        if isinstance(size, (list, tuple)) and len(size) == 2:
-            return tuple(int(v) for v in size)
     if isinstance(model, dict) and "image_size" in model:
         size = model["image_size"]
         if isinstance(size, (list, tuple)) and len(size) == 2:
             return tuple(int(v) for v in size)
+    if model_meta and "image_size" in model_meta:
+        size = model_meta["image_size"]
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            return tuple(int(v) for v in size)
     return IMAGE_SIZE
+
+
+def get_class_count(classes: Optional[np.ndarray], model_meta: dict) -> Optional[int]:
+    if classes is not None:
+        return int(len(classes))
+    value = model_meta.get("num_classes")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def prepare_image_features(
@@ -447,93 +542,126 @@ def get_solution_tips(label) -> list:
     ]
 
 
-def render_prediction(model, X, classes, model_kind: Optional[str]) -> None:
-    if model_kind == "onnx":
-        preds = model["session"].run(None, {model["input_name"]: X})[0]
-        idx = int(np.argmax(preds[0]))
-        raw_label = classes[idx] if classes is not None and idx < len(classes) else str(idx)
-        display_pred = prettify_label(raw_label)
-        st.success(f"Prediction: {display_pred}")
-        confidence = float(np.max(preds[0]))
-        st.progress(confidence)
-        st.caption(f"Confidence: {confidence * 100:.1f}%")
-        if confidence < 0.4:
-            st.warning("Low confidence prediction. Try a clearer leaf photo.")
-
-        tips = get_solution_tips(raw_label)
-        st.markdown("**Suggested Care**")
-        for tip in tips:
-            st.write(f"- {tip}")
-        st.caption("General guidance only. Confirm with local experts for severe cases.")
-        return
-    if model_kind == "keras":
-        preds = model.predict(X, verbose=0)
-        idx = int(np.argmax(preds[0]))
-        raw_label = classes[idx] if classes is not None and idx < len(classes) else str(idx)
-        display_pred = prettify_label(raw_label)
-        st.success(f"Prediction: {display_pred}")
-        confidence = float(np.max(preds[0]))
-        st.progress(confidence)
-        st.caption(f"Confidence: {confidence * 100:.1f}%")
-        if confidence < 0.4:
-            st.warning("Low confidence prediction. Try a clearer leaf photo.")
-
-        tips = get_solution_tips(raw_label)
-        st.markdown("**Suggested Care**")
-        for tip in tips:
-            st.write(f"- {tip}")
-        st.caption("General guidance only. Confirm with local experts for severe cases.")
-        return
-    base_model = unwrap_model(model)
-    if not hasattr(base_model, "predict"):
-        raise ValueError("Loaded model.pkl does not contain a valid model with predict().")
-    prediction = base_model.predict(X)[0]
-    display_pred = prettify_label(prediction)
+def resolve_label(label, classes: Optional[np.ndarray]):
     if classes is not None:
         try:
-            if isinstance(prediction, (int, np.integer)) and 0 <= int(prediction) < len(classes):
-                display_pred = prettify_label(classes[int(prediction)])
-            elif isinstance(prediction, (float, np.floating)) and float(prediction).is_integer():
-                idx = int(prediction)
+            if isinstance(label, (int, np.integer)) and 0 <= int(label) < len(classes):
+                return classes[int(label)]
+            if isinstance(label, (float, np.floating)) and float(label).is_integer():
+                idx = int(label)
                 if 0 <= idx < len(classes):
-                    display_pred = prettify_label(classes[idx])
+                    return classes[idx]
         except Exception:
-            display_pred = prettify_label(prediction)
+            pass
+    return label
 
-    st.success(f"Prediction: {display_pred}")
 
-    if hasattr(base_model, "predict_proba"):
-        try:
-            proba = base_model.predict_proba(X)[0]
-        except Exception:
-            proba = None
-        if proba is not None:
-            confidence = float(np.max(proba))
-            st.progress(confidence)
-            st.caption(f"Confidence: {confidence * 100:.1f}%")
-            if confidence < 0.4:
-                st.warning("Low confidence prediction. Try a clearer leaf photo.")
+def render_top_matches(scores: Optional[np.ndarray], classes: Optional[np.ndarray]) -> None:
+    if scores is None or scores.ndim != 1 or scores.size <= 1:
+        return
+    top_indices = np.argsort(scores)[::-1][: min(TOP_MATCH_COUNT, scores.size)]
+    st.markdown("**Top Matches**")
+    for idx in top_indices:
+        label = classes[idx] if classes is not None and idx < len(classes) else idx
+        st.write(f"- {prettify_label(label)}: {float(scores[idx]) * 100:.1f}%")
 
-    tips = get_solution_tips(prediction)
+
+def render_prediction_result(
+    raw_label,
+    confidence: Optional[float],
+    classes: Optional[np.ndarray],
+    scores: Optional[np.ndarray],
+) -> None:
+    st.success(f"Prediction: {prettify_label(raw_label)}")
+    if confidence is not None:
+        bounded_confidence = min(max(confidence, 0.0), 1.0)
+        st.progress(bounded_confidence)
+        st.caption(f"Confidence: {bounded_confidence * 100:.1f}%")
+        if bounded_confidence < 0.4:
+            st.warning("Low confidence prediction. Try a clearer leaf photo.")
+    render_top_matches(scores, classes)
+    tips = get_solution_tips(raw_label)
     st.markdown("**Suggested Care**")
     for tip in tips:
         st.write(f"- {tip}")
     st.caption("General guidance only. Confirm with local experts for severe cases.")
 
 
+def render_prediction(model, X, classes, model_kind: Optional[str]) -> None:
+    if model_kind == "onnx":
+        preds = model["session"].run(None, {model["input_name"]: X})[0]
+        idx = int(np.argmax(preds[0]))
+        raw_label = classes[idx] if classes is not None and idx < len(classes) else str(idx)
+        scores = preds[0].astype(float)
+        confidence = float(np.max(scores))
+        render_prediction_result(raw_label, confidence, classes, scores)
+        return
+    if model_kind == "keras":
+        preds = model.predict(X, verbose=0)
+        idx = int(np.argmax(preds[0]))
+        raw_label = classes[idx] if classes is not None and idx < len(classes) else str(idx)
+        scores = preds[0].astype(float)
+        confidence = float(np.max(scores))
+        render_prediction_result(raw_label, confidence, classes, scores)
+        return
+    base_model = unwrap_model(model)
+    if not hasattr(base_model, "predict"):
+        raise ValueError("Loaded model.pkl does not contain a valid model with predict().")
+    prediction = base_model.predict(X)[0]
+    raw_label = resolve_label(prediction, classes)
+    confidence = None
+    scores = None
+    if hasattr(base_model, "predict_proba"):
+        try:
+            scores = base_model.predict_proba(X)[0].astype(float)
+        except Exception:
+            scores = None
+        if scores is not None:
+            confidence = float(np.max(scores))
+    render_prediction_result(raw_label, confidence, classes, scores)
+
+
 st.set_page_config(page_title="AgroCare AI", page_icon=":seedling:", layout="wide")
 inject_css()
 
-model, model_error, model_path, model_meta = load_model()
+available_model_files = discover_model_files()
+meta_mtime = META_PATH.stat().st_mtime if META_PATH.exists() else 0.0
+model_summaries = [
+    inspect_model_file(str(path), path.stat().st_mtime, meta_mtime) for path in available_model_files
+]
+summary_by_name = {summary["name"]: summary for summary in model_summaries}
+default_model_name = choose_default_model_name(model_summaries)
+
+selected_model_name = ""
+if model_summaries:
+    model_names = [summary["name"] for summary in model_summaries]
+    default_index = model_names.index(default_model_name) if default_model_name in model_names else 0
+    selected_model_name = st.sidebar.selectbox(
+        "Active model",
+        options=model_names,
+        index=default_index,
+        format_func=lambda name: format_model_option(summary_by_name[name]),
+    )
+
+selected_model_path = Path(summary_by_name[selected_model_name]["path"]) if selected_model_name else None
+selected_model_mtime = selected_model_path.stat().st_mtime if selected_model_path is not None else 0.0
+
+model, model_error, model_path, model_meta = load_model(
+    str(selected_model_path) if selected_model_path is not None else "",
+    selected_model_mtime,
+    meta_mtime,
+)
 model_kind = model_meta.get("kind") if model_meta else None
 feature_count = get_feature_count(model, model_kind) if model is not None else None
 classes = get_encoder_classes(model, model_meta) if model is not None else None
 image_size = get_image_size(model, model_meta)
+class_count = get_class_count(classes, model_meta) if model is not None else None
 
 model_status = "Loaded" if model is not None else "Missing"
 model_file = model_path.name if model_path is not None else "None"
-feature_value = str(feature_count) if feature_count is not None else "N/A" if model_kind == "keras" else "Unknown"
-class_value = str(len(classes)) if classes is not None else "Unknown"
+model_type = (model_kind or "unknown").upper() if model is not None else "Unknown"
+feature_value = str(feature_count) if feature_count is not None else "N/A" if model_kind in {"keras", "onnx"} else "Unknown"
+class_value = str(class_count) if class_count is not None else "Unknown"
 image_value = f"{image_size[0]}x{image_size[1]}" if model is not None else "Unknown"
 
 st.markdown(
@@ -543,8 +671,8 @@ st.markdown(
     <div class="badge">AgroCare AI</div>
     <h1>Harvest Health Intelligence</h1>
     <p>
-      Plug in your `model.onnx`, `model.keras`, `model.pkl`, or `model_full.pkl` and get instant crop diagnostics from leaf images.
-      This UI stays focused on image-based prediction only.
+      Plug in your trained classifier and get instant crop diagnostics from uploaded images.
+      The app supports custom class sets through `model_meta.json` or labels bundled inside the saved model.
     </p>
   </div>
 </div>
@@ -562,6 +690,10 @@ st.markdown(
   <div class="circle-card">
     <h4>Model File</h4>
     <p>{model_file}</p>
+  </div>
+  <div class="circle-card">
+    <h4>Model Type</h4>
+    <p>{model_type}</p>
   </div>
   <div class="circle-card">
     <h4>Expected Features</h4>
@@ -583,6 +715,7 @@ st.markdown(
     """.format(
         model_status=model_status,
         model_file=model_file,
+        model_type=model_type,
         feature_value=feature_value,
         class_value=class_value,
         image_value=image_value,
@@ -592,7 +725,7 @@ st.markdown(
 
 if model is None:
     st.markdown(
-        '<div class="callout">Model not found. Place `model.onnx`, `model.keras`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.</div>',
+        '<div class="callout">Model not found. Place `model.onnx`, `model.keras`, `model.h5`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.</div>',
         unsafe_allow_html=True,
     )
 
@@ -601,20 +734,21 @@ tabs = st.tabs(["Predict"])
 with tabs[0]:
     st.markdown('<div class="card">', unsafe_allow_html=True)
     st.subheader("Make a Prediction")
-    st.write("Upload a leaf image and the model will return its best prediction.")
+    st.write("Upload a plant image and the model will return its best prediction.")
 
     image_cols = st.columns([1.2, 1])
     with image_cols[0]:
-        image_file = st.file_uploader("Upload a leaf image", type=["jpg", "jpeg", "png"])
+        image_file = st.file_uploader("Upload a plant image", type=SUPPORTED_UPLOAD_TYPES)
         if image_file is not None:
-            preview = Image.open(image_file)
+            with Image.open(image_file) as uploaded_image:
+                preview = uploaded_image.copy()
             st.image(preview, caption="Uploaded image", use_container_width=True)
 
         if st.button("Run Image Prediction"):
             if model is None:
-                st.error("No model is loaded. Place `model.onnx`, `model.keras`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.")
+                st.error("No model is loaded. Place `model.onnx`, `model.keras`, `model.h5`, `model.pkl`, or `model_full.pkl` in the project root and restart the app.")
             elif image_file is None:
-                st.error("Please upload a leaf image before running the prediction.")
+                st.error("Please upload an image before running the prediction.")
             else:
                 try:
                     X = prepare_image_features(
@@ -633,10 +767,10 @@ with tabs[0]:
             """
 <div class="mini-card">
   <h4>Capture Guide</h4>
-  <p>Use natural light, keep the leaf centered, and avoid blurry shots.</p>
-  <p style="margin-top:8px;color:#9fd6ab;">Square images work best for the sample model.</p>
+  <p>Use natural light, keep the plant area centered, and avoid blurry shots.</p>
+  <p style="margin-top:8px;color:#9fd6ab;">The current model expects {image_value} images after resizing.</p>
 </div>
-            """,
+            """.format(image_value=image_value),
             unsafe_allow_html=True,
         )
 
@@ -644,9 +778,23 @@ with tabs[0]:
 
 with st.sidebar:
     st.markdown("## Status")
+    if len(model_summaries) > 1:
+        st.info("Multiple model files were found. Use the selector above to choose which one the app should use.")
     if model_error:
-        st.error("Model load error. Please replace model.onnx, model.keras, model.pkl, or model_full.pkl.")
+        st.error("Model load error. Please replace model.onnx, model.keras, model.h5, model.pkl, or model_full.pkl.")
     elif model is None:
-        st.warning("Model missing. Add model.onnx, model.keras, model.pkl, or model_full.pkl to the project root.")
+        st.warning("Model missing. Add model.onnx, model.keras, model.h5, model.pkl, or model_full.pkl to the project root.")
     else:
         st.success(f"Model loaded successfully: {model_file}")
+        st.caption(f"Model type: {model_type}")
+        if selected_model_name:
+            st.caption(f"Active selection: {selected_model_name}")
+        if classes is None:
+            st.info("No class labels were found in metadata. Predictions may use numeric class indices.")
+        else:
+            with st.expander("View detected classes"):
+                preview_count = min(12, len(classes))
+                for label in classes[:preview_count]:
+                    st.write(f"- {prettify_label(label)}")
+                if len(classes) > preview_count:
+                    st.caption(f"+ {len(classes) - preview_count} more classes")

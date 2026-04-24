@@ -6,7 +6,7 @@ A Streamlit web application for AI-based leaf disease prediction.
 
 1. Run the Streamlit app.
 2. Upload a leaf image for prediction.
-3. The app loads `model.onnx` from the project root when available.
+3. The app loads the first available model from the project root: `model.onnx`, `model.keras`, `model.h5`, `model.pkl`, or `model_full.pkl`.
 4. A prediction is displayed instantly.
 
 ## Run locally
@@ -39,13 +39,12 @@ The script will create a local `.venv`, install dependencies, and launch Streaml
 Train a higher-accuracy CNN (recommended) using the current folder structure:
 
 ```bash
-pip install tensorflow tf2onnx
+pip install tensorflow
 python train.py --train-dir "Train/Train" --val-dir "Validation/Validation" --preset cnn --image-size 160 --epochs 12 --fine-tune --output model.keras
 ```
 
 This will save:
 - `model.keras` for local training work
-- `model.onnx` for Streamlit Cloud deployment
 - `model_meta.json` with class labels and image size
 
 The default app deployment only needs the packages in `requirements.txt`.
@@ -61,8 +60,36 @@ Artifacts include:
 - Class labels
 - The image size used during training
 
+### Using a new dataset
+
+`train.py` now auto-detects the number of classes from the training folder by default.
+Your dataset should look like this:
+
+```text
+your-train-folder/
+  class_1/
+  class_2/
+  class_3/
+```
+
+Optional validation data should use the same class folder names.
+
+Examples:
+
+```bash
+python train.py --train-dir "MyTrain" --val-dir "MyVal" --preset best --output model.pkl
+python train.py --train-dir "MyTrain" --val-dir "MyVal" --preset cnn --output model.keras
+```
+
+If you want to enforce a fixed class count, pass `--expected-classes`:
+
+```bash
+python train.py --train-dir "MyTrain" --val-dir "MyVal" --expected-classes 12 --preset best --output model.pkl
+```
+
 ## Notes
 
 - `model.onnx` is the preferred deployment format for Streamlit Cloud.
 - `model.pkl` should be a scikit-learn-like model with a working `predict` method.
+- `train.py` currently saves `.keras` for CNN models and `.pkl` for scikit-learn models.
 - If you create your own model, keep the input format consistent with the app.
